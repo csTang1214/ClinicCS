@@ -1,10 +1,15 @@
-import { Pool } from 'pg';
-import { pipeline } from '@xenova/transformers';
-import dotenv from 'dotenv';
-import path from 'path';
-
-dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+// pgvector_queries.ts — public RAG API for the agent layer.
+//
+// Thin adapter over src/rag/*: intent -> section mapping, then the hybrid
+// (dense + lexical) -> RRF -> cross-encoder rerank pipeline in rag/retrieve.ts.
+// The exported shapes (QueryResult, queryClinicContext, formatContextForLLM,
+// globalSearch, getDocumentsBySection, initializePgVectorCollection, and the
+// getClinic*/getAppointment*/getPayment*/getEmergency* helpers) are unchanged
+// so intent_actions.ts / langchain_agent.ts / langchain_tools.ts keep working.
+import type { Pool } from 'pg';
+import { sharedPool } from '../rag/db.js';
+import { retrieve, buildContext, RetrievedChunk } from '../rag/retrieve.js';
+import { ragConfig } from '../rag/config.js';
 
 type QueryContext = {
   intent: string[];
@@ -19,30 +24,7 @@ export type QueryResult = {
   ids: string[];
 };
 
-const pool = new Pool({
-  host:     process.env.DB_HOST,
-  port:     parseInt(process.env.DB_PORT || '5432'),
-  database: process.env.DB_NAME,
-  user:     process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  ssl:      process.env.DB_HOST?.includes('supabase') ? { rejectUnauthorized: false } : false,
-});
-
-let embedder: any = null;
-
-async function getEmbedder() {
-  if (!embedder) {
-    embedder = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
-  }
-  return embedder;
-}
-
-async function embed(text: string): Promise<string> {
-  const extractor = await getEmbedder();
-  const output = await extractor(text, { pooling: 'mean', normalize: true });
-  const values = Array.from(output.data as Float32Array);
-  return `[${values.join(',')}]`;
-}
+const pool: Pool = sharedPool();
 
 const intentSectionMap: Record<string, string[]> = {
   BOOKING: ['Appointments'],
@@ -59,91 +41,66 @@ const intentSectionMap: Record<string, string[]> = {
   OTHER: [],
 };
 
+function toQueryResult(chunks: RetrievedChunk[]): QueryResult {
+  return {
+    documents: chunks.map(c => c.content),
+    metadatas: chunks.map(c => ({
+      section: c.section, title: c.title, source: c.source, url: c.url, docId: c.docId,
+    })),
+    distances: chunks.map(c => 1 - c.score),   // lower = closer, keeps old semantics
+    ids: chunks.map(c => c.id),
+  };
+}
+
 export async function initializePgVectorCollection(): Promise<number> {
   const result = await pool.query('SELECT COUNT(*) FROM public.clinic_documents');
   return parseInt(result.rows[0].count, 10);
 }
 
 export async function queryClinicContext(context: QueryContext): Promise<QueryResult> {
-  const sections = context.intent.flatMap(i => intentSectionMap[i] || []);
-  const uniqueSections = Array.from(new Set(sections));
-  const vectorStr = await embed(context.message);
-
-  let result;
-  if (uniqueSections.length > 0) {
-    result = await pool.query(
-      `SELECT id, section, content,
-              1 - (embedding <=> $1::vector) AS similarity
-       FROM public.clinic_documents
-       WHERE section = ANY($2)
-       ORDER BY embedding <=> $1::vector
-       LIMIT 5`,
-      [vectorStr, uniqueSections]
-    );
-  } else {
-    result = await pool.query(
-      `SELECT id, section, content,
-              1 - (embedding <=> $1::vector) AS similarity
-       FROM public.clinic_documents
-       ORDER BY embedding <=> $1::vector
-       LIMIT 5`,
-      [vectorStr]
-    );
-  }
-
-  return {
-    documents: result.rows.map(r => r.content),
-    metadatas: result.rows.map(r => ({ section: r.section })),
-    distances: result.rows.map(r => 1 - parseFloat(r.similarity)),
-    ids: result.rows.map(r => r.id),
-  };
+  const sections = Array.from(
+    new Set(context.intent.flatMap(i => intentSectionMap[i] || [])),
+  );
+  const chunks = await retrieve(pool, { query: context.message, sections });
+  return toQueryResult(chunks);
 }
 
 export function formatContextForLLM(results: QueryResult): string {
-  if (results.documents.length === 0) {
-    return 'No relevant information found in the clinic database.';
-  }
-  return (
-    'Relevant clinic information:\n\n' +
-    results.documents
-      .map((doc, idx) => `[${results.metadatas[idx]?.section ?? 'Unknown'}]\n${doc}`)
-      .join('\n\n---\n\n')
-  );
+  // rebuild RetrievedChunk-ish objects for the shared budgeter
+  const chunks: RetrievedChunk[] = results.documents.map((content, i) => ({
+    id: results.ids[i] ?? String(i),
+    docId: results.metadatas[i]?.docId ?? '',
+    section: results.metadatas[i]?.section ?? 'Unknown',
+    title: results.metadatas[i]?.title ?? null,
+    source: results.metadatas[i]?.source ?? 'clinic',
+    url: results.metadatas[i]?.url ?? null,
+    content,
+    rrf: 0,
+    score: 1 - (results.distances[i] ?? 0),
+  }));
+  return buildContext(chunks);
 }
 
 export async function getDocumentsBySection(section: string): Promise<QueryResult> {
   const result = await pool.query(
-    'SELECT id, section, content FROM public.clinic_documents WHERE section = $1',
-    [section]
+    'SELECT id, section, title, source, url, content FROM public.clinic_documents WHERE section = $1 ORDER BY doc_id, chunk_index',
+    [section],
   );
   return {
     documents: result.rows.map(r => r.content),
-    metadatas: result.rows.map(r => ({ section: r.section })),
+    metadatas: result.rows.map(r => ({ section: r.section, title: r.title, source: r.source, url: r.url })),
     distances: [],
     ids: result.rows.map(r => r.id),
   };
 }
 
 export async function globalSearch(query: string): Promise<QueryResult> {
-  const vectorStr = await embed(query);
-  const result = await pool.query(
-    `SELECT id, section, content,
-            1 - (embedding <=> $1::vector) AS similarity
-     FROM public.clinic_documents
-     ORDER BY embedding <=> $1::vector
-     LIMIT 10`,
-    [vectorStr]
-  );
-  return {
-    documents: result.rows.map(r => r.content),
-    metadatas: result.rows.map(r => ({ section: r.section })),
-    distances: result.rows.map(r => 1 - parseFloat(r.similarity)),
-    ids: result.rows.map(r => r.id),
-  };
+  const chunks = await retrieve(pool, { query, sections: [], topN: Math.max(10, ragConfig.topN) });
+  return toQueryResult(chunks);
 }
 
 export async function queryWithContext(
-  context: QueryContext
+  context: QueryContext,
 ): Promise<{ context: string; rawResults: QueryResult }> {
   const results = await queryClinicContext(context);
   return { context: formatContextForLLM(results), rawResults: results };

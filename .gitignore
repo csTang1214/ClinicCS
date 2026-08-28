@@ -8,5 +8,20 @@ venv/
 __pycache__/
 *.pyc
 .vercel
-chroma/
-data/
+chroma/*
+!chroma/DEPRECATED.md
+data/*
+# keep the hand-authored RAG knowledge base and dataset samples in the repo,
+# but never the bulk raw downloads
+!data/knowledge/
+data/knowledge/raw/*
+!data/knowledge/raw/*.sample.csv
+!data/knowledge/raw/README.md
+
+.vercel
+
+# eval run outputs are regenerated locally; keep only reference snapshots
+backend/eval/results/*
+!backend/eval/results/baseline.md
+!backend/eval/results/sweep.md
+!backend/eval/results/agent_after.md

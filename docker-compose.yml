@@ -1,0 +1,114 @@
+services:
+  postgres:
+    # pgvector/pgvector:pg15 ships pgvector >= 0.7 -> supports the HNSW index the
+    # hybrid RAG retriever needs. After first start, run (from backend/):
+    #   npm run rag:migrate      # schema + HNSW + GIN indexes on clinic_documents
+    #   npm run rag:ingest -- --source all
+    image: pgvector/pgvector:pg15
+    container_name: clinic_postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-clinic_db}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: clinic_ollama
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_MODELS: /root/.ollama/models
+      OLLAMA_KEEP_ALIVE: 10m
+      OLLAMA_NUM_PARALLEL: 1
+    volumes:
+      - ollama_data:/root/.ollama
+      - ./chatbot/model:/models
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 10s
+      timeout: 30s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 6G
+        reservations:
+          cpus: '2.0'
+          memory: 6G
+    # Note: After container starts, pull models with:
+    # docker-compose exec ollama ollama pull phi4:latest
+    # docker-compose exec ollama ollama create phi-classifier -f /models/Modelfile.phi4
+
+  redis:
+    image: redis:7-alpine
+    container_name: clinic_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+  ollama_data:
+  redis_data:
+
+# docker-compose up -d
+# docker-compose exec postgres psql -U postgres -d clinic_db
+# \
+
+# Postgres tables
+# Table "public.doctors"
+#      Column     |          Type          | Collation | Nullable |               Default               
+# ----------------+------------------------+-----------+----------+-------------------------------------
+#  id             | integer                |           | not null | nextval('doctors_id_seq'::regclass)
+#  first_name     | character varying(50)  |           | not null | 
+#  last_name      | character varying(50)  |           | not null | 
+#  specialty      | character varying(100) |           |          | 
+#  license_number | character varying(20)  |           | not null | 
+#  email          | character varying(100) |           |          | 
+#  phone          | character varying(20)  |           |          | 
+#  hire_date      | date                   |           |          | CURRENT_DATE
+#  is_active      | boolean                |           |          | true
+
+# Table "public.patients"
+#     Column     |            Type             | Collation | Nullable |               Default                
+# ---------------+-----------------------------+-----------+----------+--------------------------------------
+#  id            | integer                     |           | not null | nextval('patients_id_seq'::regclass)
+#  first_name    | character varying(50)       |           | not null | 
+#  last_name     | character varying(50)       |           | not null | 
+#  date_of_birth | date                        |           | not null | 
+#  email         | character varying(100)      |           |          | 
+#  phone         | character varying(20)       |           |          | 
+#  address       | text                        |           |          | 
+#  created_at    | timestamp without time zone |           |          | CURRENT_TIMESTAMP
+#  updated_at    | timestamp without time zone |           |          | CURRENT_TIMESTAMP
+#  password      | character varying(255)      |           | not null | 
+
+# Table "public.appointments"
+#       Column      |            Type             | Collation | Nullable |                 Default                  
+# ------------------+-----------------------------+-----------+----------+------------------------------------------
+#  id               | integer                     |           | not null | nextval('appointments_id_seq'::regclass)
+#  patient_id       | integer                     |           |          | 
+#  doctor_id        | integer                     |           |          | 
+#  appointment_date | timestamp without time zone |           | not null | 
+#  duration_minutes | integer                     |           |          | 30
+#  status           | character varying(20)       |           |          | 'scheduled'::character varying
+#  notes            | text                        |           |          | 
+#  created_at       | timestamp without time zone |           |          | CURRENT_TIMESTAMP
+
+# https://frontend-rho-bice-58.vercel.app

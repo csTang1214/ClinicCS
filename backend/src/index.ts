@@ -98,7 +98,7 @@ async function checkPgVector() {
     const count = await initializePgVectorCollection();
     if (count === 0) {
       console.warn('[pgvector] Collection is empty — RAG will not work.');
-      console.warn('[pgvector] Run: npx tsx src/utils/populate_pgvector.ts');
+      console.warn('[pgvector] Run: npm run rag:migrate && npm run rag:ingest -- --source all');
     } else {
       console.log(`[pgvector] Collection ready: ${count} documents`);
     }
@@ -115,6 +115,12 @@ async function startServer() {
     await initializeAgent();
     console.log('LC Agent initialized');
     await checkPgVector();
+
+    // Warm the RAG models so the first informational query isn't slow (non-fatal).
+    void Promise.all([
+      import('./rag/embed.js').then(m => m.warmup()),
+      import('./rag/rerank.js').then(m => m.warmup()),
+    ]).catch(err => console.warn('[rag] warmup skipped:', err instanceof Error ? err.message : err));
   } catch (err) {
     console.error('PostgreSQL connection failed', err);
     process.exit(1);

@@ -50,19 +50,33 @@ function classifyIntentByKeywords(userMessage: string): IntentResult {
   return { intent: 'GENERAL_INQUIRY', confidence: 0.5, reason: 'No keyword match' };
 }
 
-async function classifyIntentWithLLM(userMessage: string): Promise<IntentResult> {
-  const response = await getGroq().chat.completions.create({
+// Reasoning-style models (gpt-oss, qwen3, deepseek-r1) spend tokens on an
+// internal trace before emitting `content`; a 40-token cap starves the verdict.
+const CLASSIFIER_IS_REASONING = /gpt-oss|qwen3|deepseek|r1|compound/i.test(CLASSIFIER_MODEL);
+
+async function classifyIntentWithLLM(userMessage: string, context?: string): Promise<IntentResult> {
+  // A short follow-up ("and on Saturday?", "what about insurance?") is
+  // meaningless in isolation — give the classifier the last exchange so it
+  // resolves the topic instead of guessing (often wrongly, e.g. BOOKING).
+  const userContent = context
+    ? `Recent conversation (for context only):\n${context}\n\nClassify THIS latest patient message:\n${userMessage}`
+    : userMessage;
+  const params: Record<string, unknown> = {
     model: CLASSIFIER_MODEL,
     messages: [
       { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: userMessage },
+      { role: 'user', content: userContent },
     ],
     temperature: 0,
-    max_tokens: 40,
+    max_tokens: CLASSIFIER_IS_REASONING ? 1024 : 40,
     top_p: 0.5,
-  });
+  };
+  if (CLASSIFIER_IS_REASONING) params.reasoning_effort = 'low';
 
-  const text = response.choices[0].message.content ?? '';
+  const response = await getGroq().chat.completions.create(params as any);
+
+  const msg = response.choices[0].message as any;
+  const text: string = (msg.content ?? '') || (msg.reasoning ?? '');
   const intentMatch    = text.match(/INTENT:\s*(\w+)/i);
   const confidenceMatch = text.match(/CONFIDENCE:\s*([\d.]+)/i);
   const reasonMatch    = text.match(/REASON:\s*(.+)/i);
@@ -77,9 +91,9 @@ async function classifyIntentWithLLM(userMessage: string): Promise<IntentResult>
   };
 }
 
-export const classifyIntent = async (userMessage: string): Promise<IntentResult> => {
+export const classifyIntent = async (userMessage: string, context?: string): Promise<IntentResult> => {
   try {
-    const result = await classifyIntentWithLLM(userMessage);
+    const result = await classifyIntentWithLLM(userMessage, context);
     console.log(`[Intent] LLM: ${result.intent} (${result.confidence})`);
     if (result.confidence < CONFIDENCE_THRESHOLD) {
       console.log(`[Intent] Low confidence (${result.confidence} < ${CONFIDENCE_THRESHOLD}) — falling back to GENERAL_INQUIRY`);

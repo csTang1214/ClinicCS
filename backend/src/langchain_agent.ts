@@ -37,6 +37,19 @@ interface SessionState {
 const SESSION_TTL_SECONDS = 7200;
 const sessionKey = (id: string) => `session:${id}`;
 
+// Reasoning-style models (gpt-oss, qwen3, deepseek-r1) burn output tokens on an
+// internal trace before emitting `content`; the Llama-tuned max_tokens here
+// (80–300) would starve the visible answer. Pad the budget and damp the trace
+// for those models only — Llama configs are byte-for-byte unchanged.
+const IS_REASONING_MODEL = /gpt-oss|qwen3|deepseek|r1|compound/i.test(
+  `${process.env.GROQ_CHAT_MODEL ?? ''} ${process.env.GROQ_CLASSIFIER_MODEL ?? ''}`,
+);
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function groqParams(p: any): any {
+  if (!IS_REASONING_MODEL) return p;
+  return { ...p, max_tokens: Math.max(p.max_tokens ?? 512, 1024), reasoning_effort: 'low' };
+}
+
 // In-memory fallback used when Redis is unreachable
 const memoryStore = new Map<string, SessionState>();
 
@@ -124,13 +137,14 @@ ${conversation}
 JSON:`;
 
   try {
-    const resp = await groq.chat.completions.create({
+    const resp = await groq.chat.completions.create(groqParams({
       model: process.env.GROQ_CLASSIFIER_MODEL || 'llama-3.1-8b-instant',
       messages: [{ role: 'user', content: prompt }],
       temperature: 0,
       max_tokens: 80,
-    });
-    const raw = resp.choices[0].message.content ?? '';
+    }));
+    const m0: any = resp.choices[0].message;
+    const raw = (m0.content ?? '') || (m0.reasoning ?? '');
     const match = raw.match(/\{[\s\S]*?\}/);
     if (!match) { console.warn('[Extract] No JSON:', raw.slice(0, 80)); return {}; }
     const parsed = JSON.parse(match[0]);
@@ -178,10 +192,10 @@ Rules:
 
     default:
       return ragContext
-        ? `You are a clinic customer service assistant. Answer the patient's question using ONLY the clinic information provided below. Be concise and direct. Do not say you are "checking", "looking up", or "searching" — all information you need is already in the context below. If the context doesn't cover the question, say so briefly.
+        ? `You are a clinic customer service assistant. Answer the patient's question using ONLY the clinic information provided below. Be concise and direct. Do not say you are "checking", "looking up", or "searching" — all information you need is already in the context below. If the context doesn't cover the question, say so briefly. Do not state a phone number, email address, or street/postal address unless it appears in the information below — if it isn't there, tell the patient to check the clinic website or ask at reception rather than giving a number.
 
 ${ragContext}`
-        : `You are a clinic customer service assistant. Answer the patient's question briefly and directly. If you don't have specific information, suggest the patient call or visit the clinic.`;
+        : `You are a clinic customer service assistant. Answer the patient's question briefly and directly. If you don't have specific information, tell the patient to check the clinic website or ask at reception — do not invent a phone number, email address, or postal address.`;
   }
 }
 
@@ -350,13 +364,14 @@ ${ragContext}
 JSON array for ${dayName}:`;
 
   try {
-    const resp = await groq.chat.completions.create({
+    const resp = await groq.chat.completions.create(groqParams({
       model: process.env.GROQ_CLASSIFIER_MODEL || 'llama-3.1-8b-instant',
       messages: [{ role: 'user', content: prompt }],
       temperature: 0,
       max_tokens: 100,
-    });
-    const raw = resp.choices[0].message.content ?? '';
+    }));
+    const m1: any = resp.choices[0].message;
+    const raw = (m1.content ?? '') || (m1.reasoning ?? '');
     const match = raw.match(/\[[\s\S]*?\]/);
     if (match) {
       const parsed: unknown = JSON.parse(match[0]);
@@ -540,13 +555,13 @@ async function generateLLMResponse(
   fallback: string,
 ): Promise<string> {
   try {
-    const resp = await groq.chat.completions.create({
+    const resp = await groq.chat.completions.create(groqParams({
       model: process.env.GROQ_CHAT_MODEL || 'llama-3.3-70b-versatile',
       messages,
       temperature: 0.3,
       max_tokens: 200,
       top_p: 0.9,
-    });
+    }));
     return resp.choices[0].message.content?.trim() || fallback;
   } catch (err) {
     console.warn('[LLM] generateLLMResponse failed:', err instanceof Error ? err.message : err);
@@ -554,89 +569,62 @@ async function generateLLMResponse(
   }
 }
 
-// ── Groq tool-calling for RAG intents ────────────────────────────────────────
+// ── RAG-grounded answer for informational intents ───────────────────────────
+// The caller has already decided (shouldRetrieveRAG) that this turn needs the
+// knowledge base, so retrieve directly rather than asking the model to choose a
+// tool — forced tool_choice is unreliable across models (Groq gpt-oss can 400
+// with "did not call a tool") and cost an extra round trip even on Llama.
 
-const CLINIC_INFO_TOOL: Groq.Chat.ChatCompletionTool = {
-  type: 'function',
-  function: {
-    name: 'get_clinic_info',
-    description:
-      'Retrieves clinic information: hours, location, services, policies, payments, prescriptions, and emergency contacts. Always call this before answering any question about the clinic.',
-    parameters: {
-      type: 'object' as const,
-      properties: {
-        query: { type: 'string', description: 'The patient question to look up' },
-      },
-      required: ['query'],
-    },
-  },
-};
-
-async function generateWithToolCall(
+async function generateGroundedAnswer(
   groq: Groq,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   intent: string,
   pool: Pool,
   userId: string | number | null,
   sessionId: string,
-): Promise<string> {
+): Promise<{ text: string; context: string | null }> {
   const chatModel = process.env.GROQ_CHAT_MODEL || 'llama-3.3-70b-versatile';
+  const query = messages[messages.length - 1]?.content ?? '';
 
-  // Force tool call so the model MUST retrieve clinic data before responding
-  const firstPass = await groq.chat.completions.create({
-    model: chatModel,
-    messages,
-    tools: [CLINIC_INFO_TOOL],
-    tool_choice: { type: 'function', function: { name: 'get_clinic_info' } },
-    temperature: 0.1,
-    max_tokens: 100,
-  });
-
-  const assistantMsg = firstPass.choices[0].message;
-  const toolCalls = assistantMsg.tool_calls ?? [];
-
-  if (toolCalls.length === 0) {
-    // Model chose not to call — fall back to direct response
-    return await generateLLMResponse(groq, messages, 'Please contact the clinic directly for assistance.');
-  }
-
-  // Execute the tool call(s)
-  const toolResultMessages: Groq.Chat.ChatCompletionMessageParam[] = [
-    ...messages,
-    assistantMsg as Groq.Chat.ChatCompletionMessageParam,
-  ];
-
-  for (const tc of toolCalls) {
-    let result = 'No clinic information found.';
-    if (tc.function.name === 'get_clinic_info') {
-      try {
-        const args = JSON.parse(tc.function.arguments) as { query?: string };
-        const rag = await handleRAGIntent(intent, {
-          pool,
-          message: args.query ?? messages[messages.length - 1].content,
-          userId,
-          sessionId,
-        });
-        if (rag.success && rag.message && !rag.message.startsWith('No relevant')) {
-          result = rag.message.substring(0, 2000);
-        }
-      } catch (err) {
-        console.warn('[RAG] Tool execution failed:', err instanceof Error ? err.message : err);
-      }
+  let context: string | null = null;
+  try {
+    const rag = await handleRAGIntent(intent, { pool, message: query, userId, sessionId });
+    if (rag.success && rag.message && !rag.message.startsWith('No relevant')) {
+      context = rag.message.substring(0, 2000);
     }
-    console.log(`[RAG] Tool ${tc.function.name}: ${result.length} chars`);
-    toolResultMessages.push({ role: 'tool', tool_call_id: tc.id, content: result });
+  } catch (err) {
+    console.warn('[RAG] retrieval failed:', err instanceof Error ? err.message : err);
   }
+  console.log(`[RAG] context: ${context ? `${context.length} chars` : 'none'}`);
 
-  // Final pass — model now has the retrieved context and produces the answer
-  const finalPass = await groq.chat.completions.create({
+  // Relay everything the context gives (hours, prices, policies). The one hard
+  // rule: do not manufacture a contact detail — the model pattern-completes
+  // plausible-looking phone numbers that are not the clinic's.
+  const NO_INVENTED_CONTACT =
+    'Do not state a phone number, email address, or street/postal address unless it appears in ' +
+    'the information above. If the patient needs a contact detail that is not provided, tell them ' +
+    'to check the clinic website or ask at reception rather than giving a number.';
+
+  const systemPrompt = context
+    ? 'You are a clinic customer service assistant. Answer the patient using ONLY the clinic ' +
+      'information below. Be concise and direct. If it does not cover the question, say so briefly ' +
+      `and point them to the clinic. ${NO_INVENTED_CONTACT}\n\n${context}`
+    : 'You are a clinic customer service assistant. The knowledge base returned NO information for ' +
+      'this question. Do NOT invent facts, names, numbers, hours, prices, or policies. Tell the ' +
+      `patient you do not have that on file and to contact the clinic. ${NO_INVENTED_CONTACT}`;
+
+  const resp = await groq.chat.completions.create(groqParams({
     model: chatModel,
-    messages: toolResultMessages,
-    temperature: 0.3,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      ...messages.filter(m => m.role !== 'system'),
+    ],
+    temperature: context ? 0.3 : 0,
     max_tokens: 300,
-  });
+  }));
 
-  return finalPass.choices[0].message.content?.trim() || 'Please contact the clinic directly for assistance.';
+  const text = resp.choices[0].message.content?.trim() || 'Please contact the clinic directly for assistance.';
+  return { text, context };
 }
 
 // ── Agent ─────────────────────────────────────────────────────────────────────
@@ -646,7 +634,12 @@ export async function createChatAgent(_tools: Tool[], pool?: Pool): Promise<Agen
   console.log('[Agent] Using Groq API');
 
   const shouldRetrieveRAG = (intent: string, confidence: number): boolean => {
-    const always = new Set(['CLINIC_INFO', 'SERVICES', 'PAYMENT_BILLING', 'INSURANCE', 'PRESCRIPTION_REFERRAL']);
+    // EMERGENCY / FEEDBACK_COMPLAINT included so the clinic's own emergency
+    // contacts and complaints procedure are surfaced, not left to the LLM.
+    const always = new Set([
+      'CLINIC_INFO', 'SERVICES', 'PAYMENT_BILLING', 'INSURANCE',
+      'PRESCRIPTION_REFERRAL', 'EMERGENCY', 'FEEDBACK_COMPLAINT',
+    ]);
     if (intent === 'GENERAL_INQUIRY' || intent === 'OTHER') return confidence >= 0.8;
     return always.has(intent);
   };
@@ -673,7 +666,10 @@ export async function createChatAgent(_tools: Tool[], pool?: Pool): Promise<Agen
           intent = session.activeIntent;
           confidence = 1.0;
         } else {
-          const result = await classifyIntent(userMessage);
+          const convoContext = session.history.slice(-2)
+            .map(h => `${h.role === 'user' ? 'Patient' : 'Assistant'}: ${h.content}`)
+            .join('\n');
+          const result = await classifyIntent(userMessage, convoContext || undefined);
           const classified = result.intent || 'GENERAL_INQUIRY';
           confidence = result.confidence || 0.5;
           intent = (TRANSACTIONAL.has(session.activeIntent) && !TRANSACTIONAL.has(classified))
@@ -1003,18 +999,28 @@ export async function createChatAgent(_tools: Tool[], pool?: Pool): Promise<Agen
         }
 
         // ── Non-transactional intents ──────────────────────────────────────────
-        const isFollowUp = intent === session.activeIntent && session.history.length > 0;
-        const useRAG = !isFollowUp && shouldRetrieveRAG(intent, confidence) && !!pool;
+        // A same-intent follow-up is usually a NEW question about the same area
+        // ("and on Saturday?", "what about insurance?"), so it still needs its
+        // own retrieval. Only skip RAG for bare acknowledgements, where the
+        // previously retrieved context (ragContextCache) is enough.
+        const isAcknowledgement = /^\s*(?:thank(?:s| you)?|thx|ty|ok(?:ay)?|k|cool|great|perfect|awesome|nice|got it|understood|cheers|brilliant|no(?:\sthanks?)?|nope|nvm|never\s?mind|that'?s (?:all|it)|all good|bye)[\s!.]*$/i
+          .test(userMessage.trim());
+        const useRAG = shouldRetrieveRAG(intent, confidence) && !!pool && !isAcknowledgement;
 
         const baseMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-          { role: 'system', content: buildSystemPrompt(intent, '', {}) },
-          ...session.history.slice(-4),
+          { role: 'system', content: buildSystemPrompt(intent, useRAG ? '' : (session.ragContextCache || ''), {}) },
+          ...session.history.slice(-6),
           { role: 'user', content: userMessage },
         ];
 
-        const raw = useRAG
-          ? await generateWithToolCall(groq, baseMessages, intent, pool!, userId || null, sessionId || 'agent')
-          : await generateLLMResponse(groq, baseMessages, 'Please contact the clinic directly for assistance.');
+        let raw: string;
+        if (useRAG) {
+          const out = await generateGroundedAnswer(groq, baseMessages, intent, pool!, userId || null, sessionId || 'agent');
+          raw = out.text;
+          if (out.context) session.ragContextCache = out.context;   // reuse on the next bare "thanks"
+        } else {
+          raw = await generateLLMResponse(groq, baseMessages, 'Please contact the clinic directly for assistance.');
+        }
         const responseText = processResponse(raw, {});
 
         await persistSession(sessionId, session, userMessage, responseText, '');
