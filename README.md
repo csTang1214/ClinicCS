@@ -18,6 +18,8 @@ backend/    Express + TypeScript API, LangChain agent, Groq-hosted LLMs, Postgre
 chatbot/    Local model experimentation: fine-tuning notebooks and Ollama Modelfiles (not used in production)
 ```
 
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full system design — the agent, the hybrid RAG pipeline, the data model, and the evaluation harness.
+
 In production, the frontend is deployed on Vercel and the backend on Render (see [`render.yaml`](render.yaml)); Postgres and Redis are provisioned separately (e.g. Supabase for Postgres, Render Redis).
 
 Locally, [`docker-compose.yml`](docker-compose.yml) spins up Postgres (with the pgvector extension), Redis, and an optional Ollama container for local model testing.
